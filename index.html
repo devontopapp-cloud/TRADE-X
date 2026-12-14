@@ -171,7 +171,31 @@ window.addEventListener('unhandledrejection',e=>{console.error(e.reason);const b
 // Supabase Authentication + database (project URL + publishable key).
 const SUPABASE_URL='https://itorwbmmvtoamohgintg.supabase.co';
 const SUPABASE_ANON_KEY='sb_publishable_nzq38OMP74iOJFmrTJWBzQ_c-jyTKXL';
-try{if(window.supabase?.createClient){authClient=window.supabase.createClient(SUPABASE_URL,SUPABASE_ANON_KEY,{auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:true},global:{headers:{'X-Client-Info':'trade-x-pro-web'}}});sb=authClient;}}catch(initError){console.error('Supabase init failed',initError);}
+// Optional proxy (e.g. Cloudflare Worker) for networks that block supabase.co: localStorage.setItem('TDX_SB_PROXY','https://your-proxy.workers.dev')
+let SB_ENDPOINT=SUPABASE_URL;try{const p=localStorage.getItem('TDX_SB_PROXY');if(p&&/^https:\/\//.test(p))SB_ENDPOINT=p.replace(/\/+$/,'');}catch(e){}
+// fetch with automatic retry on temporary network failures (flaky mobile data / DNS)
+async function robustFetch(input,init){
+  let lastErr;
+  for(let i=0;i<3;i++){
+    try{return await fetch(input,init);}
+    catch(e){lastErr=e;if(i<2)await new Promise(r=>setTimeout(r,600*(i+1)));}
+  }
+  throw lastErr;
+}
+try{if(window.supabase?.createClient){authClient=window.supabase.createClient(SB_ENDPOINT,SUPABASE_ANON_KEY,{auth:{persistSession:true,autoRefreshToken:true,detectSessionInUrl:true},global:{fetch:robustFetch,headers:{'X-Client-Info':'trade-x-pro-web'}}});sb=authClient;}}catch(initError){console.error('Supabase init failed',initError);}
+// Finds out WHY Supabase is unreachable and returns a specific Bangla message
+async function diagnoseConnection(){
+  if(!navigator.onLine)return 'আপনার ফোনে Internet বন্ধ আছে। Wi-Fi/Mobile Data চালু করে আবার চেষ্টা করুন।';
+  try{
+    const ctrl=new AbortController();const t=setTimeout(()=>ctrl.abort(),8000);
+    const r=await fetch(SB_ENDPOINT+'/auth/v1/health',{headers:{apikey:SUPABASE_ANON_KEY},signal:ctrl.signal});clearTimeout(t);
+    if(r.status>=500)return 'Supabase প্রজেক্ট চালু নেই (Paused হতে পারে)। Supabase Dashboard-এ গিয়ে Restore project দিন।';
+    if(r.status===401||r.status===403)return 'Supabase পাওয়া গেছে কিন্তু API key গ্রহণ করছে না। Dashboard → Settings → API Keys থেকে Publishable key আবার কপি করে বসান।';
+    return 'Supabase সার্ভার ঠিক আছে, কিন্তু রিকোয়েস্ট ব্যর্থ হয়েছে। Page Refresh করে আবার চেষ্টা করুন।';
+  }catch(e){
+    return 'আপনার নেটওয়ার্ক (ISP/DNS) supabase.co ব্লক করছে বলে মনে হচ্ছে। ফোনের Private DNS-এ one.one.one.one সেট করুন অথবা VPN/1.1.1.1 চালু করে আবার চেষ্টা করুন।';
+  }
+}
 function setAuthMessage(text,good=false){$('authMessage').textContent=text;$('authMessage').style.color=good?'#087443':'#b42318';}
 function friendlyAuthError(error){
   const m=String(error?.message||error||'Authentication failed');
@@ -181,7 +205,7 @@ function friendlyAuthError(error){
   if(/email rate limit|rate limit/i.test(m))return 'অনেকবার চেষ্টা করা হয়েছে। কিছুক্ষণ অপেক্ষা করে আবার চেষ্টা করুন।';
   if(/signup is disabled|signups not allowed/i.test(m))return 'নতুন Account খোলা বন্ধ আছে। Supabase Authentication Settings-এ Allow new users to sign up চালু করুন।';
   if(/email address is invalid/i.test(m))return 'সঠিক Email Address লিখুন।';
-  if(/fetch|network|failed to fetch/i.test(m))return 'Internet বা Supabase connection পাওয়া যাচ্ছে না। সংযোগ পরীক্ষা করে আবার চেষ্টা করুন।';
+  if(/fetch|network|failed to fetch|load failed/i.test(m))return 'Internet বা Supabase connection পাওয়া যাচ্ছে না। সংযোগ পরীক্ষা করে আবার চেষ্টা করুন।';
   return m;
 }
 function setAuthMode(mode){authMode=mode;const signup=mode==='signup';$('loginTab').classList.toggle('active',!signup);$('signupTab').classList.toggle('active',signup);$('authTitle').textContent=signup?'নতুন অ্যাকাউন্ট তৈরি করুন':'আপনার অ্যাকাউন্টে প্রবেশ করুন';$('authSubmit').textContent=signup?'Create account':'Sign in';$('authPassword').autocomplete=signup?'new-password':'current-password';$('resendConfirmBtn').classList.add('hidden');setAuthMessage('');}
@@ -216,7 +240,12 @@ if($('authSubmit'))$('authSubmit').onclick=async()=>{
     }
     if(result.data.user && result.data.session){user={id:result.data.user.id,email:result.data.user.email};showApp();await checkAdmin();refreshTdx();loadBalances();renderTdxTradeHistory();}
     else if(authMode==='login'){setAuthMessage('Login সম্পন্ন হয়নি। Supabase session পাওয়া যায়নি। আবার চেষ্টা করুন।');}
-  }catch(e){console.error('TRADE-X auth error:',e);setAuthMessage(friendlyAuthError(e));}
+  }catch(e){
+    console.error('TRADE-X auth error:',e);
+    const fe=friendlyAuthError(e);
+    if(/fetch|network|failed to fetch|load failed/i.test(String(e?.message||e))){setAuthMessage('Connection পরীক্ষা করা হচ্ছে…');setAuthMessage(await diagnoseConnection());}
+    else setAuthMessage(fe);
+  }
   finally{$('authSubmit').disabled=false;}
 };
 if($('signOutBtn'))$('signOutBtn').onclick=async()=>{try{if(!authClient)throw new Error('Supabase connection পাওয়া যায়নি');const {error}=await authClient.auth.signOut();if(error)throw error;stopMarket();user={id:null,email:''};$('app').classList.add('hidden');$('authScreen').classList.remove('hidden');setAuthMessage('আপনি সফলভাবে Sign out করেছেন।',true);}catch(e){toast('Sign out হয়নি: '+friendlyAuthError(e));}};
